@@ -74,7 +74,7 @@ h1,h2,h3,h4,p{margin:0}
 .glass{background:var(--glass);border:1px solid var(--stroke);border-radius:var(--r);
   backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);box-shadow:var(--shadow)}
 .eyebrow{font-size:12px;letter-spacing:.22em;color:var(--faint);text-transform:uppercase;font-weight:600}
-.sec{padding:76px 0 20px;position:relative;scroll-margin-top:12px}
+.sec{padding:76px 0 calc(var(--dock-h) + 26px);position:relative;scroll-margin-top:12px}
 .sec-head{margin-bottom:26px;text-align:center}
 .sec-head .k{display:inline-block;font-size:12.5px;letter-spacing:.18em;color:var(--rose);
   background:rgba(255,143,174,.1);border:1px solid rgba(255,143,174,.25);
@@ -439,7 +439,7 @@ body.locked #app,body.locked #dock,body.locked #musicBtn,body.locked #toast{opac
 .who-pick button:active{transform:scale(.96)}
 /* ---------- responsive ---------- */
 @media (min-width:760px){
-  .sec{padding:96px 0 24px}
+  .sec{padding:96px 0 calc(var(--dock-h) + 26px)}
   .cards{grid-template-columns:repeat(4,1fr);gap:14px}
   .flip{height:158px}
   .gallery{display:grid;grid-template-columns:1fr 1fr;gap:40px 34px;align-items:start}
