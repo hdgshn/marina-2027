@@ -720,7 +720,7 @@ body.locked #app,body.locked #dock,body.locked #musicBtn,body.locked #toast{opac
     <div class="chat-body" id="chatBody"></div>
     <div class="chat-note" id="chatNote"></div>
     <div class="chat-input">
-      <textarea id="chatText" rows="1" placeholder="اكتبي حاجة…"></textarea>
+      <textarea id="chatText" rows="1" placeholder="اكتبي حاجة…" maxlength="500"></textarea>
       <button id="chatSend" aria-label="إرسال">➤</button>
     </div>
     <div class="who-pick" id="whoPick">
@@ -1066,7 +1066,43 @@ var me='', msgs=[];
 try{ me=localStorage.getItem(WHOKEY)||'' }catch(e){}
 try{ msgs=JSON.parse(localStorage.getItem(STORE)||'[]') }catch(e){ msgs=[] }
 if(!Array.isArray(msgs)) msgs=[];
-var ch=null, chatReady=false, chatFailed=false, connecting=false;
+var TABLE='chat_messages', client=null, mode='', ch=null, chatReady=false, chatFailed=false, connecting=false;
+var KEYCACHE=null, SALT='marina-2027-chat-v1', PBKDF2_ITER=150000, MAX_CHARS=500;
+function b64(buf){var a=new Uint8Array(buf),b='';for(var i=0;i<a.length;i++)b+=String.fromCharCode(a[i]);return btoa(b)}
+function unb64(str){var bin=atob(str),a=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return a}
+function haveCrypto(){ return !!(window.crypto&&window.crypto.subtle&&window.TextEncoder&&window.TextDecoder) }
+function chatKey(){
+  if(KEYCACHE) return Promise.resolve(KEYCACHE);
+  var enc=new TextEncoder();
+  return crypto.subtle.importKey('raw',enc.encode(PASSWORD),{name:'PBKDF2'},false,['deriveKey'])
+    .then(function(base){
+      return crypto.subtle.deriveKey({name:'PBKDF2',salt:enc.encode(SALT),iterations:PBKDF2_ITER,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    })
+    .then(function(k){ KEYCACHE=k; return k });
+}
+function encryptMsg(text){
+  return chatKey().then(function(k){
+    var iv=crypto.getRandomValues(new Uint8Array(12));
+    return crypto.subtle.encrypt({name:'AES-GCM',iv:iv},k,new TextEncoder().encode(text)).then(function(ct){
+      var out=new Uint8Array(12+ct.byteLength);
+      out.set(iv,0); out.set(new Uint8Array(ct),12);
+      return b64(out);
+    });
+  });
+}
+function decryptMsg(packed){
+  return chatKey().then(function(k){
+    var raw=unb64(packed);
+    if(raw.length<29) throw new Error('short');
+    return crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12)},k,raw.slice(12))
+      .then(function(pt){ return new TextDecoder().decode(pt) });
+  });
+}
+function rowToMsg(r){
+  return decryptMsg(r.body).then(function(txt){
+    return {id:r.id,from:r.sender,text:txt,ts:Date.parse(r.created_at)||Date.now()};
+  }).catch(function(){ return null });
+}
 
 function esc(t){ return String(t).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c] }) }
 function saveChat(){ try{ localStorage.setItem(STORE,JSON.stringify(msgs.slice(-150))) }catch(e){} }
@@ -1093,12 +1129,13 @@ function renderChat(){
   });
   b.scrollTop=b.scrollHeight;
 }
-function addMsg(m){
-  if(!m||!m.text||!m.id) return;
-  for(var i=0;i<msgs.length;i++){ if(msgs[i].id===m.id) return }
+function addMsg(m,quiet){
+  if(!m||!m.text||!m.id) return false;
+  for(var i=0;i<msgs.length;i++){ if(msgs[i].id===m.id) return false }
   msgs.push({id:m.id,from:m.from||'?',text:String(m.text).slice(0,1000),ts:m.ts||Date.now()});
-  if(msgs.length>150) msgs=msgs.slice(-150);
-  saveChat(); renderChat();
+  if(msgs.length>400) msgs=msgs.slice(-400);
+  if(!quiet){ saveChat(); renderChat() }
+  return true;
 }
 function sendRaw(ev,payload){
   if(!ch) return;
@@ -1115,25 +1152,63 @@ function loadSupabase(){
     document.head.appendChild(s);
   });
 }
+function mapRow(r){ return {id:r.id,from:r.sender,text:r.body,ts:Date.parse(r.created_at)||Date.now()} }
+function sortMsgs(){ msgs.sort(function(a,b){ return (a.ts||0)-(b.ts||0) }) }
+function loadHistory(){
+  return client.from(TABLE).select('id,sender,body,created_at').order('created_at',{ascending:true}).limit(300)
+    .then(function(res){
+      if(res.error) return false;
+      var rows=res.data||[];
+      return Promise.all(rows.map(rowToMsg)).then(function(list){
+        for(var i=0;i<list.length;i++){ if(list[i]) addMsg(list[i],true) }
+        sortMsgs(); saveChat(); renderChat();
+        return true;
+      });
+    });
+}
+function startDbLive(){
+  ch=client.channel('m2027-db-chat');
+  ch.on('postgres_changes',{event:'INSERT',schema:'public',table:TABLE},function(p){
+    if(p&&p.new) rowToMsg(p.new).then(function(m){ if(m) addMsg(m) });
+  });
+  ch.subscribe(function(status){
+    if(status==='SUBSCRIBED'){ chatReady=true; connecting=false; setStatus('متوصلين · الرسايل بتوصل على طول'); $('#chatNote').textContent='' }
+    else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
+      connecting=false; setStatus('الرسايل بتتحفظ · التحديث اللحظي واقف دلوقتي');
+    }
+  });
+}
+function startBroadcast(){
+  mode='local';
+  ch=client.channel(CHAN,{config:{broadcast:{self:false}}});
+  ch.on('broadcast',{event:'msg'},function(p){ if(p&&p.payload) addMsg(p.payload) });
+  ch.on('broadcast',{event:'hello'},function(){ announce() });
+  ch.on('broadcast',{event:'sync'},function(p){
+    if(p&&p.payload&&Array.isArray(p.payload.msgs)) p.payload.msgs.forEach(function(m){ addMsg(m) });
+  });
+  ch.subscribe(function(status){
+    if(status==='SUBSCRIBED'){ chatReady=true; connecting=false; setStatus('متوصلين · الرسايل بتوصل على طول'); $('#chatNote').textContent=''; announce() }
+    else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
+      chatFailed=true; connecting=false;
+      setStatus('مش قادرين نوصل دلوقتي · محفوظ على الجهاز');
+      offlineNote();
+    }
+  });
+}
 function connect(){
   if(chatReady||chatFailed||connecting||!window.Promise) return;
   connecting=true;
   setStatus('بنجهز الشات…');
   loadSupabase().then(function(sb){
-    var client=sb.createClient(CHAT_URL,CHAT_KEY);
-    ch=client.channel(CHAN,{config:{broadcast:{self:false}}});
-    ch.on('broadcast',{event:'msg'},function(p){ if(p&&p.payload) addMsg(p.payload) });
-    ch.on('broadcast',{event:'hello'},function(){ announce() });
-    ch.on('broadcast',{event:'sync'},function(p){
-      if(p&&p.payload&&Array.isArray(p.payload.msgs)) p.payload.msgs.forEach(addMsg);
-    });
-    ch.subscribe(function(status){
-      if(status==='SUBSCRIBED'){ chatReady=true; connecting=false; setStatus('متوصلين · الرسايل بتوصل على طول'); $('#chatNote').textContent=''; announce() }
-      else if(status==='CHANNEL_ERROR'||status==='TIMED_OUT'||status==='CLOSED'){
-        chatFailed=true; connecting=false;
-        setStatus('مش قادرين نوصل دلوقتي · محفوظ على الجهاز');
-        offlineNote();
-      }
+    client=sb.createClient(CHAT_URL,CHAT_KEY);
+    if(!haveCrypto()){ return startBroadcast() }
+    return client.from(TABLE).select('id').limit(1).then(function(probe){
+      if(probe.error){ return startBroadcast() }
+      mode='db';
+      return loadHistory().then(function(ok){
+        if(!ok){ return startBroadcast() }
+        startDbLive();
+      });
     });
   }).catch(function(){
     chatFailed=true; connecting=false;
@@ -1145,9 +1220,27 @@ function sendMsg(){
   var ta=$('#chatText'), text=(ta.value||'').trim();
   if(!text) return;
   if(!me){ $('#whoPick').style.display='flex'; return }
-  var m={id:'m'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),from:me,text:text.slice(0,1000),ts:Date.now()};
-  addMsg(m);
   ta.value=''; ta.style.height='auto';
+  var tmpId='m'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+  if(mode==='db'&&client){
+    var plain=text.slice(0,MAX_CHARS);
+    encryptMsg(plain).then(function(packed){
+      return client.from(TABLE).insert({sender:me,body:packed}).select('id,sender,body,created_at');
+    }).then(function(res){
+      if(res.error||!res.data||!res.data[0]){
+        addMsg({id:tmpId,from:me,text:plain,ts:Date.now()});
+        offlineNote();
+        return;
+      }
+      return rowToMsg(res.data[0]).then(function(m){ if(m) addMsg(m); else addMsg({id:tmpId,from:me,text:plain,ts:Date.now()}) });
+    }).catch(function(){
+      addMsg({id:tmpId,from:me,text:plain,ts:Date.now()});
+      offlineNote();
+    });
+    return;
+  }
+  var m={id:tmpId,from:me,text:text.slice(0,1000),ts:Date.now()};
+  addMsg(m);
   if(ch){ try{ var p=ch.send({type:'broadcast',event:'msg',payload:m}); if(p&&p.catch) p.catch(function(){offlineNote()}) }catch(e){ offlineNote() } }
   else offlineNote();
 }
@@ -1156,6 +1249,7 @@ function openChat(){
   $('#chatSheet').setAttribute('aria-hidden','false');
   document.body.classList.add('chat-open');
   renderChat(); connect();
+  if(mode==='db'&&client){ loadHistory() }
   $('#whoPick').style.display=me?'none':'flex';
   setTimeout(function(){ try{ $('#chatText').focus() }catch(e){} },420);
 }
