@@ -782,7 +782,7 @@ song.addEventListener('error',function(){songOK=false;musicBtn.classList.remove(
 function startSong(){
   if(!songOK) return;
   try{
-    song.volume=0.85;
+    song.volume=0.5;
     var p=song.play();
     if(p&&p.then){p.then(function(){songStarted=true;musicBtn.classList.add('playing')})
       .catch(function(){musicBtn.classList.remove('playing')})}
